@@ -1,5 +1,5 @@
 // Author the local HUD overlay and the Pak's two cooked Blueprint assets.
-#include "SalvageAuthor.h"
+#include "DefenseAuthor.h"
 
 #include "AssetRegistry/AssetRegistryState.h"
 #include "AssetRegistryModule.h"
@@ -54,12 +54,50 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, FSD, "FSD");
 
 namespace
 {
+// Bind each stock HUD to its event and the exact reflected Blueprint signature.
+struct DefenseType
+{
+    const TCHAR* EventPath;
+    const TCHAR* HudPath;
+    const TCHAR* CountField;
+    const TCHAR* BonusInput;
+    const TCHAR* BonusOutput;
+    const TCHAR* EventTitleField;
+    const TCHAR* PaintFunction;
+    const TCHAR* RefreshFunction;
+    bool bBracketInRetainer;
+};
+
+// Uplink and Fuel Cells share the drop-pod event base and HUD.
+constexpr DefenseType DropPodDefense{
+    TEXT("/Game/GameElements/Objectives/Salvage/EVENT_DropPodDefense_Base"),
+    TEXT("/Game/UI/MainOnscreenHUD/Events/HUD_Salvage_Defend"),
+    TEXT("DefendingPlayerCount"), TEXT("DefendingPlayers"), TEXT("ReturnValue"), TEXT("EventText"),
+    TEXT("PaintSeconds"), TEXT("RefreshWidget"), false
+};
+
+// Black Box retains the space-separated replicated field and an ordinary out pin.
+constexpr DefenseType BlackBoxDefense{
+    TEXT("/Game/GameElements/Objectives/DeepDive/Defense/EVENT_Defense_Base"),
+    TEXT("/Game/UI/MainOnscreenHUD/Events/HUD_Defend_Event"),
+    TEXT("Defending player count"), TEXT("DefendingPlayerCount"), TEXT("DefenseBonus"), TEXT("Event Text"),
+    TEXT("PaintBlackBoxSeconds"), TEXT("RefreshBlackBoxWidget"), true
+};
+
+// Pair the reflected references with the typed stubs used to generate K2 calls.
+struct DefenseBinding
+{
+    const DefenseType& Type;
+    UClass* Event;
+    UClass* Hud;
+};
+
 // The registry contains only the two owned packages. Stock paths are authoring fixtures.
-constexpr TCHAR EventPath[] = TEXT("/Game/GameElements/Objectives/Salvage/EVENT_DropPodDefense_Base");
-constexpr TCHAR HudPath[] = TEXT("/Game/UI/MainOnscreenHUD/Events/HUD_Salvage_Defend");
 constexpr TCHAR StockTitlePath[] = TEXT("/Game/UI/MainOnscreenHUD/Standard/HUD_DefaultLabel");
-constexpr TCHAR LabelPath[] = TEXT("/Game/SalvageCountdown/WBP_SalvageSeconds");
-constexpr TCHAR InitPath[] = TEXT("/Game/SalvageCountdown/InitCave");
+constexpr TCHAR LabelPath[] = TEXT("/Game/DefenseCountdown/WBP_DefenseSeconds");
+constexpr TCHAR InitPath[] = TEXT("/Game/DefenseCountdown/InitCave");
+// The timer calls the same local poll for both defense HUDs.
+constexpr TCHAR PollFunction[] = TEXT("RefreshDefenseHud");
 // Sample both replicated inputs even when team size changes between defender updates.
 constexpr TCHAR RefreshSeconds[] = TEXT("0.15");
 // Leave a small gap between the measured title and the matching countdown.
@@ -68,11 +106,11 @@ constexpr TCHAR HeaderGap[] = TEXT("10.0");
 constexpr TCHAR HeaderBaselineInset[] = TEXT("3.0");
 // Keep the failure color distinct while sharing the title font and effects.
 constexpr TCHAR FailureColor[] = TEXT("(SpecifiedColor=(R=1.0,G=0.30,B=0.24,A=1.0),ColorUseRule=UseColor_Specified)");
-// The original bracket occupies slot zero of the stock canvas.
+// The stock bracket or its retainer occupies slot zero of the canvas.
 constexpr TCHAR CountdownCanvasIndex[] = TEXT("1");
 constexpr TCHAR StockBracket[] = TEXT("Basic_HUD_BracketWindowBigWindowBracketBig");
 
-#include "SalvageGraph.inl"
+#include "DefenseGraph.inl"
 
 // Compile and persist one generated editor asset, including its dependency metadata.
 void Compile(UBlueprint* Blueprint, bool bSave)
@@ -95,7 +133,7 @@ UBlueprint* Make(const TCHAR* Path, bool bWidget = false)
     const FName Name(*FPackageName::GetLongPackageAssetName(Path));
     return FKismetEditorUtilities::CreateBlueprint(bWidget ? UUserWidget::StaticClass() : AActor::StaticClass(),
         CreatePackage(Path), Name, BPTYPE_Normal, bWidget ? UWidgetBlueprint::StaticClass() : UBlueprint::StaticClass(),
-        bWidget ? UWidgetBlueprintGeneratedClass::StaticClass() : UBlueprintGeneratedClass::StaticClass(), TEXT("SalvageCountdown"));
+        bWidget ? UWidgetBlueprintGeneratedClass::StaticClass() : UBlueprintGeneratedClass::StaticClass(), TEXT("DefenseCountdown"));
 }
 
 // Declare a member with the UE4.27 reflected type of the stock or owned field.
@@ -105,22 +143,25 @@ void Member(UBlueprint* Blueprint, const TCHAR* Name, FName Category, UClass* Cl
 }
 
 // Stub the stock event signature. The cooked shipping import resolves the real function.
-UClass* MakeEventStub()
+UClass* MakeEventStub(const DefenseType& Defense)
 {
-    auto* BP = Make(EventPath);
+    auto* BP = Make(Defense.EventPath);
     Member(BP, TEXT("Progress"), UEdGraphSchema_K2::PC_Float);
     Member(BP, TEXT("InitialProgress"), UEdGraphSchema_K2::PC_Float);
     Member(BP, TEXT("Duration"), UEdGraphSchema_K2::PC_Float);
-    Member(BP, TEXT("DefendingPlayerCount"), UEdGraphSchema_K2::PC_Int);
+    Member(BP, Defense.CountField, UEdGraphSchema_K2::PC_Int);
+    Member(BP, Defense.EventTitleField, UEdGraphSchema_K2::PC_Text);
     Member(BP, TEXT("FixtureMultiplier"), UEdGraphSchema_K2::PC_Float);
     auto* Entry = Function(BP, TEXT("GetDefenderBonus"));
-    Entry->AddExtraFlags(FUNC_BlueprintPure | FUNC_Const);
-    Entry->CreateUserDefinedPin(TEXT("DefendingPlayers"), Type(UEdGraphSchema_K2::PC_Int), EGPD_Output);
+    Entry->AddExtraFlags(FUNC_BlueprintPure);
+    Entry->CreateUserDefinedPin(Defense.BonusInput, Type(UEdGraphSchema_K2::PC_Int), EGPD_Output);
     auto* Graph = Entry->GetGraph();
     auto* Result = Node<UK2Node_FunctionResult>(Graph);
     Result->AllocateDefaultPins();
-    auto* Value = Result->CreateUserDefinedPin(TEXT("ReturnValue"), Type(UEdGraphSchema_K2::PC_Float), EGPD_Input);
+    auto* Value = Result->CreateUserDefinedPin(Defense.BonusOutput, Type(UEdGraphSchema_K2::PC_Float), EGPD_Input);
     Wire(Read(Graph, nullptr, TEXT("FixtureMultiplier")), Value);
+    // The Shipping fixture uses the stock progress notification to exercise failure.
+    Function(BP, TEXT("OnRep_Progress"));
     Compile(BP, true);
     return BP->GeneratedClass;
 }
@@ -135,9 +176,9 @@ UClass* MakeStockTitleStub()
 }
 
 // Declare the stock HUD members used to position the independent countdown.
-UClass* MakeHudStub(UClass* Event, UClass* Title)
+UClass* MakeHudStub(const DefenseType& Defense, UClass* Event, UClass* Title)
 {
-    auto* BP = CastChecked<UWidgetBlueprint>(Make(HudPath, true));
+    auto* BP = CastChecked<UWidgetBlueprint>(Make(Defense.HudPath, true));
     Member(BP, TEXT("Event"), UEdGraphSchema_K2::PC_Object, Event);
     Member(BP, TEXT("Header"), UEdGraphSchema_K2::PC_Object, Title);
     Member(BP, StockBracket, UEdGraphSchema_K2::PC_Object, UWidget::StaticClass());
@@ -196,9 +237,10 @@ UEdGraphPin* PositionAtHeader(UEdGraph* Graph, UEdGraphPin* Exec,
 }
 
 // Add seconds using the original per-tick rate, including its empty-zone failure rule.
-void MakePaint(UBlueprint* Blueprint, UClass* EventClass, UClass* LabelClass)
+void MakePaint(UBlueprint* Blueprint, const DefenseBinding& Defense, UClass* LabelClass)
 {
-    auto* Entry = Function(Blueprint, TEXT("PaintSeconds"));
+    auto* EventClass = Defense.Event;
+    auto* Entry = Function(Blueprint, Defense.Type.PaintFunction);
     auto* Event = Entry->CreateUserDefinedPin(TEXT("DefenseEvent"), Type(UEdGraphSchema_K2::PC_Object, EventClass), EGPD_Output);
     auto* Label = Entry->CreateUserDefinedPin(TEXT("Label"), Type(UEdGraphSchema_K2::PC_Object, LabelClass), EGPD_Output);
     auto* Header = Entry->CreateUserDefinedPin(TEXT("Header"), Type(UEdGraphSchema_K2::PC_Object, UTextBlock::StaticClass()), EGPD_Output);
@@ -211,15 +253,15 @@ void MakePaint(UBlueprint* Blueprint, UClass* EventClass, UClass* LabelClass)
     auto* Progress = Read(Graph, EventClass, TEXT("Progress"), Event);
     auto* Initial = Read(Graph, EventClass, TEXT("InitialProgress"), Event);
     auto* Duration = Read(Graph, EventClass, TEXT("Duration"), Event);
-    auto* Count = Read(Graph, EventClass, TEXT("DefendingPlayerCount"), Event);
+    auto* Count = Read(Graph, EventClass, Defense.Type.CountField, Event);
     auto* HasDefenders = Math(Graph, TEXT("Greater_IntInt"), Count, nullptr, TEXT("0"));
     auto* Bonus = Call(Graph, EventClass, TEXT("GetDefenderBonus"), nullptr, Event);
-    Wire(Count, Bonus, TEXT("DefendingPlayers"));
+    Wire(Count, Bonus, Defense.Type.BonusInput);
 
     // The stock tick subtracts twice the base speed if the zone is empty.
     auto* Factor = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectFloat"));
     Wire(HasDefenders, Factor, TEXT("bPickA"));
-    Wire(Out(Bonus), Factor, TEXT("A"));
+    Wire(Pin(Bonus, Defense.Type.BonusOutput), Factor, TEXT("A"));
     Pin(Factor, TEXT("B"))->DefaultValue = TEXT("2.0");
     auto* Remaining = Call(Graph, UKismetMathLibrary::StaticClass(), TEXT("SelectFloat"));
     Wire(HasDefenders, Remaining, TEXT("bPickA"));
@@ -272,10 +314,20 @@ void MakePaint(UBlueprint* Blueprint, UClass* EventClass, UClass* LabelClass)
     Pin(Failure, TEXT("InColorAndOpacity"))->DefaultValue = FailureColor;
 }
 
-// Connect one local label to an existing stock HUD instance.
-void MakeRefresh(UBlueprint* Blueprint, UClass* HudClass, UClass* TitleClass, UClass* LabelClass)
+// The Black Box puts the bracket and the progress title inside a retainer.
+UEdGraphPin* FindCountdownCanvas(UEdGraph* Graph, UEdGraphPin* Bracket, const DefenseType& Defense)
 {
-    auto* Entry = Function(Blueprint, TEXT("RefreshWidget"));
+    auto* Panel = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetParent"), nullptr, Bracket));
+    if (Defense.bBracketInRetainer)
+        Panel = Out(Call(Graph, UWidget::StaticClass(), TEXT("GetParent"), nullptr, Panel));
+    return CastTo(Graph, Panel, UCanvasPanel::StaticClass());
+}
+
+// Connect one local label to an existing stock HUD instance.
+void MakeRefresh(UBlueprint* Blueprint, const DefenseBinding& Defense, UClass* TitleClass, UClass* LabelClass)
+{
+    auto* HudClass = Defense.Hud;
+    auto* Entry = Function(Blueprint, Defense.Type.RefreshFunction);
     auto* Hud = Entry->CreateUserDefinedPin(TEXT("Hud"), Type(UEdGraphSchema_K2::PC_Object, HudClass), EGPD_Output);
     auto* Graph = Entry->GetGraph();
     auto* Event = Read(Graph, HudClass, TEXT("Event"), Hud);
@@ -287,14 +339,14 @@ void MakeRefresh(UBlueprint* Blueprint, UClass* HudClass, UClass* TitleClass, UC
     auto* HasTitle = Branch(Graph, Then(HasHeader), Valid(Graph, Title));
     auto* HasBracket = Branch(Graph, Then(HasTitle), Valid(Graph, Bracket));
     auto* HasPanel = Branch(Graph, Then(HasBracket), Valid(Graph, InProgress));
-    auto* Canvas = CastTo(Graph, Out(Call(Graph, UWidget::StaticClass(), TEXT("GetParent"), nullptr, Bracket)), UCanvasPanel::StaticClass());
+    auto* Canvas = FindCountdownCanvas(Graph, Bracket, Defense.Type);
     auto* CheckParent = Branch(Graph, Then(HasPanel), Valid(Graph, Canvas));
     auto* Child = Call(Graph, UPanelWidget::StaticClass(), TEXT("GetChildAt"), nullptr, Canvas);
     Pin(Child, TEXT("Index"))->DefaultValue = CountdownCanvasIndex;
     auto* Label = CastTo(Graph, Out(Child), LabelClass);
     auto* Existing = Branch(Graph, Then(CheckParent), Valid(Graph, Label));
     auto Paint = [&](UEdGraphPin* Exec, UEdGraphPin* CurrentLabel) {
-        auto* Update = Call(Graph, Blueprint->SkeletonGeneratedClass, TEXT("PaintSeconds"), Exec);
+        auto* Update = Call(Graph, Blueprint->SkeletonGeneratedClass, Defense.Type.PaintFunction, Exec);
         Wire(Event, Update, TEXT("DefenseEvent"));
         Wire(CurrentLabel, Update, TEXT("Label"));
         Wire(Title, Update, TEXT("Header"));
@@ -321,21 +373,26 @@ void MakeRefresh(UBlueprint* Blueprint, UClass* HudClass, UClass* TitleClass, UC
 }
 
 // Poll live local HUDs without adding a network actor or changing mission data.
-UClass* MakeController(UClass* Event, UClass* Hud, UClass* Title, UClass* Label)
+UClass* MakeController(TArrayView<const DefenseBinding> Defenses, UClass* Title, UClass* Label)
 {
     auto* BP = Make(InitPath);
-    MakePaint(BP, Event, Label);
+    for (const auto& Defense : Defenses) MakePaint(BP, Defense, Label);
     Compile(BP, false);
-    MakeRefresh(BP, Hud, Title, Label);
+    for (const auto& Defense : Defenses) MakeRefresh(BP, Defense, Title, Label);
     Compile(BP, false);
-    auto* Poll = Function(BP, TEXT("RefreshSalvageHud"));
+    auto* Poll = Function(BP, PollFunction);
     auto* Graph = Poll->GetGraph();
-    auto* Find = Call(Graph, UWidgetBlueprintLibrary::StaticClass(), TEXT("GetAllWidgetsOfClass"), Then(Poll));
-    Pin(Find, TEXT("WidgetClass"))->DefaultObject = Hud;
-    Pin(Find, TEXT("TopLevelOnly"))->DefaultValue = TEXT("false");
-    auto* Loop = ForEach(Graph, Then(Find), Pin(Find, TEXT("FoundWidgets")));
-    auto* Update = Call(Graph, BP->SkeletonGeneratedClass, TEXT("RefreshWidget"), Pin(Loop, TEXT("LoopBody")));
-    Wire(CastTo(Graph, Pin(Loop, TEXT("Array Element")), Hud), Update, TEXT("Hud"));
+    auto* Next = Then(Poll);
+    for (const auto& Defense : Defenses)
+    {
+        auto* Find = Call(Graph, UWidgetBlueprintLibrary::StaticClass(), TEXT("GetAllWidgetsOfClass"), Next);
+        Pin(Find, TEXT("WidgetClass"))->DefaultObject = Defense.Hud;
+        Pin(Find, TEXT("TopLevelOnly"))->DefaultValue = TEXT("false");
+        auto* Loop = ForEach(Graph, Then(Find), Pin(Find, TEXT("FoundWidgets")));
+        auto* Update = Call(Graph, BP->SkeletonGeneratedClass, Defense.Type.RefreshFunction, Pin(Loop, TEXT("LoopBody")));
+        Wire(CastTo(Graph, Pin(Loop, TEXT("Array Element")), Defense.Hud), Update, TEXT("Hud"));
+        Next = Pin(Loop, TEXT("Completed"));
+    }
     auto* Events = FBlueprintEditorUtils::FindEventGraph(BP);
     auto* Begin = Node<UK2Node_Event>(Events);
     Begin->EventReference.SetExternalMember(TEXT("ReceiveBeginPlay"), AActor::StaticClass());
@@ -345,14 +402,14 @@ UClass* MakeController(UClass* Event, UClass* Hud, UClass* Title, UClass* Label)
     Self->AllocateDefaultPins();
     auto* Timer = Call(Events, UKismetSystemLibrary::StaticClass(), TEXT("K2_SetTimer"), Then(Begin));
     Wire(Pin(Self, TEXT("self")), Timer, TEXT("Object"));
-    Pin(Timer, TEXT("FunctionName"))->DefaultValue = TEXT("RefreshSalvageHud");
+    Pin(Timer, TEXT("FunctionName"))->DefaultValue = PollFunction;
     Pin(Timer, TEXT("Time"))->DefaultValue = RefreshSeconds;
     Pin(Timer, TEXT("bLooping"))->DefaultValue = TEXT("true");
     Compile(BP, true);
     return BP->GeneratedClass;
 }
 
-#include "SalvagePreview.inl"
+#include "DefensePreview.inl"
 
 // Exclude all editor-only stock-path stubs from the installable registry.
 bool WriteRegistry(const FString& Input, const FString& Output)
@@ -385,17 +442,21 @@ bool WriteRegistry(const FString& Input, const FString& Output)
 }
 
 // Build the local UI assets or write the release registry from cooked output.
-int32 USalvageAuthorCommandlet::Main(const FString& Params)
+int32 UDefenseAuthorCommandlet::Main(const FString& Params)
 {
     FString Input, Output;
     if (FParse::Value(*Params, TEXT("RegistryInput="), Input) && FParse::Value(*Params, TEXT("RegistryOutput="), Output))
         return WriteRegistry(Input, Output) ? 0 : 1;
-    auto* Event = MakeEventStub();
     auto* Title = MakeStockTitleStub();
-    auto* Hud = MakeHudStub(Event, Title);
+    auto* DropPod = MakeEventStub(DropPodDefense);
+    auto* BlackBox = MakeEventStub(BlackBoxDefense);
+    const DefenseBinding Defenses[]{
+        {DropPodDefense, DropPod, MakeHudStub(DropPodDefense, DropPod, Title)},
+        {BlackBoxDefense, BlackBox, MakeHudStub(BlackBoxDefense, BlackBox, Title)}
+    };
     auto* Label = MakeLabel();
-    auto* Controller = MakeController(Event, Hud, Title, Label);
-    if (FParse::Param(*Params, TEXT("PreviewFixture"))) MakePreviewFixture(Event, Hud, Label, Controller);
-    UE_LOG(LogTemp, Display, TEXT("SALVAGE_COUNTDOWN_GENERATED"));
+    auto* Controller = MakeController(Defenses, Title, Label);
+    if (FParse::Param(*Params, TEXT("PreviewFixture"))) MakePreviewFixture(Defenses[0], Defenses[1], Label, Controller);
+    UE_LOG(LogTemp, Display, TEXT("DEFENSE_COUNTDOWN_GENERATED"));
     return 0;
 }

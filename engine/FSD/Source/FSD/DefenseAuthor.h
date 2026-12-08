@@ -1,11 +1,11 @@
-// Generate the standalone Salvage Countdown Blueprint packages.
+// Generate the standalone Defense Countdown Blueprint packages.
 #pragma once
 
 #include "Commandlets/Commandlet.h"
-#include "SalvageAuthor.generated.h"
+#include "DefenseAuthor.generated.h"
 
 UCLASS()
-class USalvageAuthorCommandlet : public UCommandlet
+class UDefenseAuthorCommandlet : public UCommandlet
 {
     GENERATED_BODY()
 public:

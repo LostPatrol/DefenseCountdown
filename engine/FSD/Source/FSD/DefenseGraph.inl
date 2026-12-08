@@ -1,4 +1,4 @@
-// UE4.27 K2 graph helpers for the two cooked Blueprints and editor fixtures.
+// UE4.27 K2 graph helpers for the Defense Countdown Blueprints and editor fixtures.
 
 // Add a graph node and lay out the generated graph for inspection.
 template<class T> T* Node(UEdGraph* Graph)
